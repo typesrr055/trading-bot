@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-# BOT_VERSION=3.0
-"""交易機器人 v3(單一檔案,純標準函式庫,不呼叫 AI)。
+# BOT_VERSION=3.1
+"""交易機器人 v3.1(單一檔案,純標準函式庫,不呼叫 AI)。
 抓 OKX 行情 -> 指標/支撐壓力 -> 只產生「順勢回檔限價單」-> 程式把關 -> 追蹤上一張方案 -> 印出可直接送出的報告。
-  python3 bot.py --capital 本金USD     例行執行(不帶 --capital 時用 100)
+  python3 bot.py                       例行執行
   python3 bot.py --confirm --why "..." [--diss "..."] [--fund "..."]   分身通過後登記方案
   python3 bot.py --reject  --why "..." [--fund "..."]                  分身否決(12 小時內不再提同一方案)
 狀態檔 state.json(與本檔同資料夾):目前方案、否決冷卻、基本面摘要。所有數字與時間都由本程式產生。
+v3.1(2026-11-18):分數 ≥50 進決策單,≥80 標「可下單」、50–79 標「僅供參考」;依交易準則加入第 4 條(槓桿硬上限 3x)、第 10 條(TP1 賺賠比 < 1.5 觀望)、第 11 條(逆 1H 趨勢不進場),本金改為 85.77(2026-11-22 更新為 86.55,並支援 --capital)。
 """
 import argparse, json, math, os, sys, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 
 CFG = dict(
-    capital_usd=100.0, risk_pct=2.0, max_lev=3.0, taker_fee_pct=0.05, mmr_pct=0.4,
-    min_rr=2.0, min_score=50, max_age_min=30, valid_h=6, max_hold_h=24, veto_h=12, fund_h=12,
+    capital_usd=85.78, risk_pct=2.0, max_lev=3.0, taker_fee_pct=0.05, mmr_pct=0.4,
+    min_rr=2.0, min_rr1=1.5, min_score=50, trade_score=80, max_age_min=30, valid_h=6, max_hold_h=24, veto_h=12, fund_h=12,
     watch=["BTC-USDT-SWAP", "ETH-USDT-SWAP", "SOL-USDT-SWAP"], auto_top_n=5, screen_pick=8,
     screen_min_usd=1e6, gate_min_usd=1e7, exclude=[])
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -263,7 +264,7 @@ def pick_targets(sgn, entry, risk, levels):
 
 
 def size_position(entry, sl, sgn):
-    """停損距離決定槓桿:名目 = 願意虧的金額 / (停損距離% + 來回手續費%)。"""
+    """停損距離決定槓桿:名目 = 願意虧的金額 / (停損距離% + 來回手續費%)。槓桿硬上限 max_lev(準則第 4 條)。"""
     cap = CFG["capital_usd"]
     stop = abs(entry - sl) / entry
     fee = 2.0 * CFG["taker_fee_pct"] / 100.0
@@ -355,8 +356,10 @@ def reasons(c, veto, now):
         r.append("賺賠比(TP2) %.2f < %g" % (c["rr2"], CFG["min_rr"]))
     elif not c["real2"]:
         r.append("目標價沒有實際支撐/壓力位")
-    if c["rr1"] < 1.0:
-        r.append("TP1 賺賠比 %.2f < 1" % c["rr1"])
+    if c["rr1"] < CFG["min_rr1"]:  # 準則第 10 條:TP1 賺賠比低於 1.5 就觀望
+        r.append("TP1 賺賠比 %.2f < %g(準則10)" % (c["rr1"], CFG["min_rr1"]))
+    if c["t1h"] == ("up" if c["sgn"] < 0 else "down"):  # 準則第 11 條:不逆 1H 趨勢進場
+        r.append("1H 趨勢 %s 與%s方向相反(準則11)" % (c["t1h"], "做空" if c["sgn"] < 0 else "做多"))
     if c["sgn"] < 0 and min(c["rsi4h"], c["rsi1d"]) < 30:
         r.append("RSI12 超賣(4H %.0f、日線 %.0f)" % (c["rsi4h"], c["rsi1d"]))
     if c["sgn"] > 0 and max(c["rsi4h"], c["rsi1d"]) > 70:
@@ -365,13 +368,15 @@ def reasons(c, veto, now):
         r.append("24 小時成交額 %.0f 百萬 USD 太小" % (c["vol"] / 1e6))
     if c["atr_mult"] < 0.999:
         r.append("停損不到 1 個 1H ATR")
+    if c["lev"] > CFG["max_lev"] + 1e-9:  # 準則第 4 條:槓桿硬上限(正常不會觸發,size_position 已封頂)
+        r.append("槓桿 %.1fx 超過硬上限 %gx(準則4)" % (c["lev"], CFG["max_lev"]))
     if veto.get("%s|%s" % (c["sym"], c["side"]), 0) > now:
         r.append("分身已否決,冷卻中")
     return r
 
 
-GATE_TXT = "只做順勢回檔限價單;日線與 4H 同向;30 日動能同向;分數≥%d;賺賠比(TP2)≥%g 且目標是實際支撐/壓力;TP1 賺賠比≥1;4H/日線 RSI12 未超賣或過熱;24 小時成交額≥%.0f 百萬 USD;停損≥1 個 1H ATR" % (
-    CFG["min_score"], CFG["min_rr"], CFG["gate_min_usd"] / 1e6)
+GATE_TXT = "只做順勢回檔限價單;日線與 4H 同向;30 日動能同向;不逆 1H 趨勢;分數≥%d(≥80 才標「可下單」);賺賠比(TP2)≥%g 且目標是實際支撐/壓力;TP1 賺賠比≥%g;4H/日線 RSI12 未超賣或過熱;24 小時成交額≥%.0f 百萬 USD;停損≥1 個 1H ATR;槓桿≤%gx" % (
+    CFG["min_score"], CFG["min_rr"], CFG["min_rr1"], CFG["gate_min_usd"] / 1e6, CFG["max_lev"])
 
 
 # ------------------------------------------------------------------ 追蹤上一張方案
@@ -433,16 +438,18 @@ DISCLAIMER = "這不是投資建議,最終決定由你負責。"
 def sheet(c, why, diss, prev, now):
     sell = c["sgn"] < 0
     act = "價格反彈到 %s 時賣出做空" % g(c["entry"]) if sell else "價格回落到 %s 時買進做多" % g(c["entry"])
+    tag = ("【可下單:分數 %.0f ≥ %d】" % (c["score"], CFG["trade_score"])) if c["score"] >= CFG["trade_score"] else \
+        ("【僅供參考:分數 %.0f < %d,原則上不下單,是否下單由你決定】" % (c["score"], CFG["trade_score"]))
     L = ["【白話摘要】",
-         "📌 一句話結論:%s %s(掛限價單等它來,不追價)。" % (act, short(c["sym"])),
+         "📌 一句話結論:%s%s %s(掛限價單等它來,不追價)。" % (tag, act, short(c["sym"])),
          "🧭 現在你要做什麼:掛限價%s %s;同時設停損 %s、停盈 TP1 %s(到了先平一半)、TP2 %s。" % (
              "賣出" if sell else "買進", g(c["entry"]), g(c["sl"]), g(c["tp1"]), g(c["tp2"])),
-         "💰 金額:名目 %.0f USD、槓桿 %.1fx(保證金 %.2f USD);停損打到約虧 %.2f USD。" % (c["notional"], c["lev"], c["margin"], c["loss"]),
+         "💰 金額:名目 %.0f USD、槓桿 %.1fx(保證金 %.2f USD);停損打到約虧 %.2f USD。請照這個金額下單,不要加大倉位(準則1:單筆風險 ≤ 本金 2%%)。" % (c["notional"], c["lev"], c["margin"], c["loss"]),
          "⏰ 什麼時候取消:%s 前沒成交就撤單;成交後最晚 %d 小時內全部出場。" % (tpe(c["valid_until"]), CFG["max_hold_h"]),
          "❓ 為什麼:%s" % why,
          "📍 上次方案:%s" % prev, DISCLAIMER, "",
          "【決策單】%s(台北)|現價 %s" % (tpe(now, "%Y-%m-%d %H:%M"), g(c["price"])),
-         "結論:%s —— %s —— 限價單(順勢回檔)" % ("做空" if sell else "做多", c["sym"]),
+         "結論:%s —— %s —— 限價單(順勢回檔)%s" % ("做空" if sell else "做多", c["sym"], tag),
          "進場:%s(%s)  停損:%s(距離 %.2f%%,%.2f 個 1H ATR)  TP1:%s  TP2:%s(賺賠比 %.2f / %.2f)" % (
              g(c["entry"]), c["src"], g(c["sl"]), c["stop_pct"], c["atr_mult"], g(c["tp1"]), g(c["tp2"]), c["rr1"], c["rr2"]),
          "倉位:名目 %.0f USD|槓桿 %.1fx|保證金 %.2f USD|停損虧 %.2f USD|估計強平 %s" % (c["notional"], c["lev"], c["margin"], c["loss"], g(c["liq"])),
@@ -555,7 +562,7 @@ def main_run():
         finish_state = json.dumps(st, sort_keys=True, ensure_ascii=False) != before
         if finish_state:
             save_state(st)
-        print("NEXT=REVIEW:用 Read 讀本資料夾的 agents-v3.md(沒有才 project_read `%sagents-v3.md`)並照做(四位分身審核後執行 --confirm 或 --reject)。" % PROJ)
+        print("NEXT=REVIEW:project_read `%sagents-v3.md` 並照做(四位分身審核後執行 --confirm 或 --reject)。" % PROJ)
     else:
         why = "沒有任何方案通過程式把關。" + (" 最接近的是 %s(%s)。" % (short(near[0]["sym"]) + (" 做空" if near[0]["sgn"] < 0 else " 做多"), "、".join(near[0]["why_not"])) if near else "")
         finish(wait_report("現在沒有符合條件的機會,觀望,不用下單。", "不用做事。", why, prev, now,
@@ -595,7 +602,7 @@ if __name__ == "__main__":
     ap.add_argument("--why", default="")
     ap.add_argument("--diss", default="")
     ap.add_argument("--fund", default="")
-    ap.add_argument("--capital", type=float)
+    ap.add_argument("--capital", type=float, default=None)  # 相容排程指令;未帶則用 CFG 內的本金
     A = ap.parse_args()
     if A.capital:
         CFG["capital_usd"] = A.capital
